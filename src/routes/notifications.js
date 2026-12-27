@@ -1,7 +1,8 @@
 const express = require('express');
 const Notification = require('../models/Notification');
-const { acknowledge } = require('../services/realtime');
+const { acknowledge ,emitToUser } = require('../services/realtime');
 const { requireAuth } = require('../middleware/auth');
+const STUDENT_TYPES = ['report_received', 'report_status']; // the alerts a student can mark as read in bulk
 
 const router = express.Router();
 router.use(requireAuth); // everyone sees only THEIR OWN alerts (the filter always uses req.user._id)
@@ -26,6 +27,22 @@ router.get('/mine', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// POST /api/notifications/read-all
+// Marks ALL of my unread student alerts (report received / status changed) as read. Staff and admin task alerts are
+// never touched here: they must be accepted one by one, because accepting also stops the buzzer and the escalation.
+router.post('/read-all', async (req, res, next) => {
+  try {
+    const unread = await Notification.find({ recipient: req.user._id, type: { $in: STUDENT_TYPES }, ackAt: null }).select('_id').limit(200);
+    if (!unread.length) return res.json({ success: true, message: 'Nothing to mark.', marked: 0 });
+    const ids = unread.map((n) => n._id);
+    await Notification.updateMany({ _id: { $in: ids }, ackAt: null }, { $set: { ackAt: new Date() } });
+    // Close them on my other tabs/devices too. The rows are already saved, so a failed push is not an error.
+    for (const id of ids) {
+      try { await emitToUser(req.user._id, 'alert:cleared', { id: String(id) }); } catch { /* ignore */ }
+    }
+    res.json({ success: true, message: 'Marked as read.', marked: ids.length });
+  } catch (err) { next(err); }
+});
 // POST /api/notifications/:id/ack
 // Same as the socket event "alert:ack": the staff member presses "Accept". Safe to call twice.
 router.post('/:id/ack', async (req, res, next) => {

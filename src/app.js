@@ -16,6 +16,9 @@ app.use('/api/auth', require('./routes/auth'));
 app.use('/api/incidents', require('./routes/incidents'));
 app.use('/api/users', require('./routes/users'));
 app.use('/api/notifications', require('./routes/notifications'));
+app.use('/api/sos', require('./routes/sos'));
+app.use('/api/admin', require('./routes/admin'));
+app.use('/api/campus', require('./routes/campus'));
 
 app.use((req, res) => res.status(404).json({ success: false, message: 'Not found.' }));
 

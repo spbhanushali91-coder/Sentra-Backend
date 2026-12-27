@@ -1,0 +1,73 @@
+const express = require('express');
+const Incident = require('../models/Incident');
+const { STATUSES, CATEGORIES, SLA_HOURS } = require('../config/constants');
+const { requireAuth, requireRole } = require('../middleware/auth');
+
+const router = express.Router();
+router.use(requireAuth, requireRole('admin')); // every route in this file is admin only
+
+const IST_MS = 5.5 * 3600 * 1000;
+
+// ------------------------------------------------------------------ meta
+// GET /api/admin/meta   (admin)   lists the admin screens need (the staff list for "assign" comes from GET /api/users)
+router.get('/meta', (req, res) =>
+  res.json({ success: true, slaHours: SLA_HOURS, statuses: STATUSES, categories: CATEGORIES }));
+
+// ------------------------------------------------------------------ stats + monthly trend
+// GET /api/admin/stats   (admin)   numbers for the Overview screen. Everything is counted in the database.
+router.get('/stats', async (req, res, next) => {
+  try {
+    const nowIst = new Date(Date.now() + IST_MS);
+    const y = nowIst.getUTCFullYear();
+    const m = nowIst.getUTCMonth();
+    const start = new Date(Date.UTC(y, m - 11, 1) - IST_MS); // first day of the month, 11 months back (IST)
+    const breachBefore = new Date(Date.now() - SLA_HOURS * 3600 * 1000);
+
+    const [byStatus, byCategory, monthly, breached, resolution] = await Promise.all([
+      Incident.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+      Incident.aggregate([{ $group: { _id: '$category', n: { $sum: 1 } } }]),
+      Incident.aggregate([
+        { $match: { createdAt: { $gte: start } } },
+        { $group: {
+          _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone: 'Asia/Kolkata' } },
+          total: { $sum: 1 },
+          resolved: { $sum: { $cond: [{ $eq: ['$status', 'Resolved'] }, 1, 0] } },
+        } },
+      ]),
+      Incident.countDocuments({ status: 'Pending', createdAt: { $lt: breachBefore } }),
+      Incident.aggregate([
+        { $match: { status: 'Resolved', resolvedAt: { $exists: true, $ne: null } } },
+        { $group: { _id: null, avgMs: { $avg: { $subtract: ['$resolvedAt', '$createdAt'] } }, n: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const counts = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    let total = 0;
+    for (const g of byStatus) { counts[g._id] = g.n; total += g.n; }
+
+    const found = Object.fromEntries(monthly.map((r) => [r._id, r]));
+    const trend = [];
+    for (let i = 11; i >= 0; i--) {
+      const d = new Date(Date.UTC(y, m - i, 1));
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      trend.push({
+        month: key,
+        label: d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit', timeZone: 'UTC' }),
+        total: found[key]?.total || 0,
+        resolved: found[key]?.resolved || 0,
+      });
+    }
+
+    res.json({
+      success: true,
+      total, ...counts, byStatus: counts,
+      byCategory: Object.fromEntries(CATEGORIES.map((c) => [c, byCategory.find((x) => x._id === c)?.n || 0])),
+      trend,
+      slaBreached: breached,
+      slaHours: SLA_HOURS,
+      avgResolutionHours: resolution[0] ? Math.round(resolution[0].avgMs / 3600000) : null,
+    });
+  } catch (err) { next(err); }
+});
+
+module.exports = router;

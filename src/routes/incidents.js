@@ -6,7 +6,9 @@ const { CATEGORIES, STATUSES, STAFF_SETTABLE_STATUSES, ASSIGNABLE_ROLES } = requ
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { upload, matchesSignature } = require('../middleware/upload');
 const { uploadBuffer, destroyAsset, openAssetStream } = require('../services/evidenceStorage');
-const { alertTaskAssigned, retractTaskAlerts , clearTaskAlerts  } = require('../services/realtime');
+const { alertTaskAssigned, retractTaskAlerts , clearTaskAlerts, notifyReporter, notifyMessage, notifyReopenRequest } = require('../services/realtime');
+
+const { buildReceiptPdf } = require('../services/receiptPdf');
 
 const router = express.Router();
 router.use(requireAuth); // every incident route needs a signed-in user
@@ -28,6 +30,15 @@ const POP_TASK = [
   { path: 'assignedTo', select: 'name' },
   { path: 'assignedBy', select: 'name' },
 ];
+
+// Student alerts: tell the reporter that their report was received / that its status changed.
+// Never throws: the change is already saved, so a failed alert is only logged. notifyReporter itself
+// skips reporters who are not students.
+const NOTIFY_STATUSES = ['In Review', 'Resolved']; // moving back to "Pending" does not alert the student
+async function tellReporter(incident, type) {
+  try { await notifyReporter({ incident, type }); }
+  catch (e) { console.error('Could not send student alert:', e.message); }
+}
 
 // ------------------------------------------------------------------ submit
 // POST /api/incidents   (student, staff)   JSON or multipart/form-data (+ optional "file")
@@ -76,6 +87,7 @@ router.post('/', requireRole('student', 'staff'), upload.single('file'), async (
     // 3) reference number + save
     doc.referenceId = await Incident.nextReferenceId();
     await doc.save();
+    await tellReporter(doc, 'report_received'); // its own try/catch: a failed alert must never undo the saved report
 
     res.status(201).json({ success: true, message: 'Report submitted', incident: doc.toOwnerView() });
   } catch (err) {
@@ -169,7 +181,7 @@ router.patch('/tasks/:referenceId', requireRole('staff'), async (req, res, next)
     const inc = await Incident.findOne({ referenceId: ref, assignedTo: req.user._id }).populate(POP_TASK);
     if (!inc) return taskNotFound(res);
     if (inc.status === 'Resolved') return bad(res, 'This task is already resolved. Ask the admin to reopen it.');
-
+    const prevStatus = inc.status;
     const finalStatus = changes.status || inc.status;
     const finalOutcome = changes.outcome !== undefined ? changes.outcome : inc.outcome;
     if (finalStatus === 'Resolved' && !finalOutcome) return bad(res, 'Write the outcome before marking this as resolved.');
@@ -181,7 +193,7 @@ router.patch('/tasks/:referenceId', requireRole('staff'), async (req, res, next)
     // The update is already saved, so a failure here must not fail the request.
     try { await clearTaskAlerts(req.user._id, inc.referenceId, req.user.name); }
     catch (e) { console.error('Could not clear task alert:', e.message); }
-
+    if (inc.status !== prevStatus && NOTIFY_STATUSES.includes(inc.status)) await tellReporter(inc, 'report_status');
     res.json({ success: true, message: 'Task updated', task: inc.toTaskView() });
   } catch (err) { next(err); }
 });
@@ -296,8 +308,10 @@ router.patch('/:referenceId', requireRole('admin'), async (req, res, next) => {
 
     const inc = await Incident.findOne({ referenceId: ref }).populate(POP_ADMIN);
     if (!inc) return notFound(res);
+    const prevStatus = inc.status;
     inc.set(changes);
     await inc.save();
+    if (inc.status !== prevStatus && NOTIFY_STATUSES.includes(inc.status)) await tellReporter(inc, 'report_status');
     res.json({ success: true, message: 'Changes saved', incident: inc.toAdminView() });
   } catch (err) { next(err); }
 });
@@ -315,9 +329,12 @@ router.get('/:referenceId/attachment', async (req, res, next) => {
         ? { referenceId: ref }
         : { referenceId: ref, $or: [{ reporter: req.user._id }, { assignedTo: req.user._id }] };
     const inc = await Incident.findOne(filter);
-    if (!inc || !inc.attachment?.publicId) return notFound(res);
+    if (!inc) return notFound(res);
 
-    const a = inc.attachment;
+    // ?n=1, 2, 3 picks a file that was added later; without it, the original one.
+    const n = Number(req.query.n) || 0;
+    const a = n ? inc.extraAttachments?.[n - 1] : inc.attachment;
+    if (!a) return notFound(res);
     const { stream, contentLength } = await openAssetStream({ publicId: a.publicId, resourceType: a.resourceType, deliveryType: a.deliveryType });
 
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' });
@@ -326,6 +343,184 @@ router.get('/:referenceId/attachment', async (req, res, next) => {
     if (contentLength) res.set('Content-Length', contentLength);
     stream.on('error', (e) => { console.error('Attachment stream error:', e.message); res.destroy(e); });
     stream.pipe(res);
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ follow-up messages
+// GET  /api/incidents/:referenceId/messages
+// POST /api/incidents/:referenceId/messages   { text }
+// Allowed: admin, the assigned staff member, and the reporter. The team asks first, then the reporter can reply.
+const MAX_MESSAGES = 100;
+
+// The report plus which side I am on, or null if it is not my report.
+async function threadFor(req) {
+  const ref = str(req.params.referenceId).trim().toUpperCase();
+  if (!REF_RE.test(ref)) return null;
+  const inc = await Incident.findOne({ referenceId: ref });
+  if (!inc) return null;
+  const me = String(req.user._id);
+  let side = null;
+  if (String(inc.reporter) === me) side = 'reporter';
+  else if (req.user.role === 'admin') side = 'admin';
+  else if (inc.assignedTo && String(inc.assignedTo) === me) side = 'staff';
+  return side ? { inc, side } : null;
+}
+const threadView = (inc) => inc.messages.map((m) => ({ from: m.from, text: m.text, at: m.at }));
+
+router.get('/:referenceId/messages', async (req, res, next) => {
+  try {
+    const thread = await threadFor(req);
+    if (!thread) return notFound(res);
+    res.json({ success: true, messages: threadView(thread.inc) });
+  } catch (err) { next(err); }
+});
+
+router.post('/:referenceId/messages', async (req, res, next) => {
+  try {
+    const thread = await threadFor(req);
+    if (!thread) return notFound(res);
+    const { inc, side } = thread;
+
+    const text = str(req.body?.text).trim();
+    if (!text || text.length > 1000) return bad(res, 'Write a message of up to 1000 characters.');
+    if (inc.status === 'Resolved') return bad(res, 'This report is resolved, so messages are closed.');
+    if (side === 'reporter' && !inc.messages.some((m) => m.from !== 'reporter'))
+      return bad(res, 'You can reply once the campus team sends a message.');
+
+    // One atomic write: two people sending together cannot overwrite each other.
+    const updated = await Incident.findOneAndUpdate(
+      { _id: inc._id, status: { $ne: 'Resolved' }, [`messages.${MAX_MESSAGES - 1}`]: { $exists: false } },
+      { $push: { messages: { from: side, text, at: new Date() } } },
+      { new: true }
+    );
+    if (!updated) return bad(res, 'No more messages can be added to this report.');
+    // The message is already saved, so a failed alert is only logged.
+    try { await notifyMessage({ incident: updated, from: side }); }
+    catch (e) { console.error('Could not send message alert:', e.message); }
+
+    res.status(201).json({ success: true, messages: threadView(updated) });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ add evidence / withdraw (reporter, Pending only)
+const MAX_EXTRA_FILES = 3;
+
+router.post('/:referenceId/evidence', requireRole('student', 'staff'), upload.single('file'), async (req, res, next) => {
+  let asset = null;
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    const inc = REF_RE.test(ref) ? await Incident.findOne({ referenceId: ref, reporter: req.user._id }) : null;
+    if (!inc) return notFound(res);
+    if (inc.status !== 'Pending') return bad(res, 'Files can be added only while the report is pending.');
+    if (inc.extraAttachments.length >= MAX_EXTRA_FILES) return bad(res, `You can add up to ${MAX_EXTRA_FILES} more files.`);
+
+    const file = req.file;
+    if (!file) return bad(res, 'Choose a file to add.');
+    if (!matchesSignature(file.buffer, file.mimetype)) return bad(res, 'The file is not a valid image or PDF.');
+
+    asset = await uploadBuffer(file.buffer, file.mimetype);
+    const updated = await Incident.findOneAndUpdate(
+      { _id: inc._id, status: 'Pending', [`extraAttachments.${MAX_EXTRA_FILES - 1}`]: { $exists: false } },
+      { $push: { extraAttachments: {
+        originalName: path.basename(file.originalname).slice(0, 255), mimeType: file.mimetype, size: file.size,
+        publicId: asset.publicId, resourceType: asset.resourceType, deliveryType: asset.deliveryType, format: asset.format,
+      } } },
+      { new: true }
+    );
+    if (!updated) {
+      await destroyAsset(asset);
+      return bad(res, 'The file could not be added. Refresh and try again.');
+    }
+    asset = null; // saved, so it must not be removed now
+    res.status(201).json({ success: true, message: 'File added.', incident: updated.toOwnerView() });
+  } catch (err) {
+    if (asset) await destroyAsset(asset);
+    next(err);
+  }
+});
+
+router.post('/:referenceId/withdraw', requireRole('student', 'staff'), async (req, res, next) => {
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    if (!REF_RE.test(ref)) return notFound(res);
+    const inc = await Incident.findOneAndUpdate(
+      { referenceId: ref, reporter: req.user._id, status: 'Pending' },
+      { $set: { withdrawnAt: new Date() } },
+      { new: true }
+    );
+    if (!inc) {
+      if (!(await Incident.exists({ referenceId: ref, reporter: req.user._id, withdrawnAt: null }))) return notFound(res);
+      return bad(res, 'Only a pending report can be withdrawn.');
+    }
+    if (inc.assignedTo) {
+      try { await retractTaskAlerts(inc.assignedTo, inc.referenceId); }
+      catch (e) { console.error('Could not remove task alerts:', e.message); }
+    }
+    res.json({ success: true, message: 'Report withdrawn.' });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ resolution feedback and reopen
+// POST /api/incidents/:referenceId/feedback   reporter   { satisfied: true | false, comment? }  (comment needed if false)
+// POST /api/incidents/:referenceId/reopen     admin      only after the reporter said "not resolved"
+router.post('/:referenceId/feedback', requireRole('student', 'staff'), async (req, res, next) => {
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    const inc = REF_RE.test(ref) ? await Incident.findOne({ referenceId: ref, reporter: req.user._id }) : null;
+    if (!inc) return notFound(res);
+
+    const satisfied = req.body?.satisfied;
+    const comment = str(req.body?.comment).trim();
+    if (typeof satisfied !== 'boolean') return bad(res, 'Say whether you are satisfied.');
+    if (!satisfied && !comment) return bad(res, 'Tell us what is still not resolved.');
+    if (comment.length > 1000) return bad(res, 'The comment is too long.');
+    if (inc.status !== 'Resolved') return bad(res, 'Feedback can be given after the report is resolved.');
+
+    const updated = await Incident.findOneAndUpdate(
+      { _id: inc._id, status: 'Resolved', feedbacks: { $not: { $elemMatch: { resolvedAt: inc.resolvedAt } } } },
+      { $push: { feedbacks: { satisfied, comment, resolvedAt: inc.resolvedAt, at: new Date() } } },
+      { new: true }
+    );
+    if (!updated) return bad(res, 'You have already given feedback.');
+
+    if (!satisfied) {
+      try { await notifyReopenRequest(updated); }
+      catch (e) { console.error('Could not send reopen alert:', e.message); }
+    }
+    res.status(201).json({ success: true, message: 'Thank you for your feedback.', incident: updated.toOwnerView() });
+  } catch (err) { next(err); }
+});
+
+router.post('/:referenceId/reopen', requireRole('admin'), async (req, res, next) => {
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    const inc = REF_RE.test(ref) ? await Incident.findOne({ referenceId: ref }) : null;
+    if (!inc) return notFound(res);
+    if (!inc.toOwnerView().reopenRequested) return bad(res, 'The reporter has not asked to reopen this report.');
+
+    inc.status = 'In Review'; // the model records the timeline step and clears resolvedAt
+    await inc.save();
+    await tellReporter(inc, 'report_status');
+    await inc.populate(POP_ADMIN);
+    res.json({ success: true, message: 'Report reopened.', incident: inc.toAdminView() });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ acknowledgment receipt
+// GET /api/incidents/:referenceId/receipt.pdf   the reporter only
+router.get('/:referenceId/receipt.pdf', requireRole('student', 'staff'), async (req, res, next) => {
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    const inc = REF_RE.test(ref) ? await Incident.findOne({ referenceId: ref, reporter: req.user._id }) : null;
+    if (!inc) return notFound(res);
+
+    const pdf = await buildReceiptPdf(inc, req.user.name);
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${inc.referenceId}-receipt.pdf"`,
+      'Cache-Control': 'private, no-store',
+    });
+    res.send(pdf);
   } catch (err) { next(err); }
 });
 

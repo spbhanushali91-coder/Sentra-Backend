@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const Counter = require('./Counter');
-const { CATEGORIES, STATUSES, REFERENCE_PREFIX } = require('../config/constants');
+const { CATEGORIES, STATUSES, REFERENCE_PREFIX, SLA_HOURS, priorityOf } = require('../config/constants');
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const attachmentSchema = new mongoose.Schema(
@@ -42,7 +42,36 @@ const incidentSchema = new mongoose.Schema(
     assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     assignedAt: { type: Date, default: null },
     outcome: { type: String, trim: true, maxlength: 2000, default: '' },
+    resolvedAt: { type: Date, default: null }, // set automatically when the status becomes Resolved (see pre-validate hook below)
     attachment: { type: attachmentSchema, default: undefined },
+    // Evidence added after submitting (while still Pending).
+    extraAttachments: { type: [attachmentSchema], default: [] },
+    // Set when the reporter takes the report back. It stays in the database but is hidden everywhere.
+    withdrawnAt: { type: Date, default: null },
+    // The reporter's answer after a report was resolved: one per resolution (matched by resolvedAt).
+    feedbacks: {
+      type: [new mongoose.Schema({
+        satisfied: { type: Boolean, required: true },
+        comment: { type: String, trim: true, maxlength: 1000, default: '' },
+        resolvedAt: { type: Date, default: null },
+        at: { type: Date, default: Date.now },
+      }, { _id: false })],
+      default: [],
+    },
+    // Every status change with its time. Filled by the hook below. No names, so anonymity is not affected.
+    statusHistory: {
+      type: [new mongoose.Schema({ status: { type: String, enum: STATUSES }, at: Date }, { _id: false })],
+      default: [],
+    },
+    // Follow-up thread. Only the SIDE that wrote is stored (no name, no id), so an anonymous reporter stays hidden.
+    messages: {
+      type: [new mongoose.Schema({
+        from: { type: String, enum: ['admin', 'staff', 'reporter'], required: true },
+        text: { type: String, required: true, trim: true, maxlength: 1000 },
+        at: { type: Date, default: Date.now },
+      }, { _id: false })],
+      default: [],
+    },
   },
   { timestamps: true }
 );
@@ -52,10 +81,51 @@ incidentSchema.index({ reporter: 1, createdAt: -1 });
 incidentSchema.index({ status: 1, category: 1, createdAt: -1 });
 incidentSchema.index({ assignedTo: 1, status: 1, assignedAt: -1 }); // staff "my tasks" list
 
+// resolvedAt follows the status by itself, so no route has to remember it (staff, admin, future reopen).
+incidentSchema.pre('validate', function () {
+  if (!this.isModified('status')) return;
+  if (this.status === 'Resolved') { if (!this.resolvedAt) this.resolvedAt = new Date(); }
+  else this.resolvedAt = null;
+});
+
+// statusHistory follows the status by itself too.
+incidentSchema.pre('validate', function () {
+  if (!this.isNew && !this.isModified('status')) return;
+  // A report saved before this field existed: keep its submission time as the first step.
+  if (!this.isNew && !this.statusHistory.length && this.createdAt && this.status !== 'Pending') {
+    this.statusHistory.push({ status: 'Pending', at: this.createdAt });
+  }
+  const last = this.statusHistory[this.statusHistory.length - 1];
+  if (last?.status === this.status) return;
+  this.statusHistory.push({ status: this.status, at: this.isNew ? this.createdAt || new Date() : new Date() });
+});
+
+// Old reports have no history yet: show only what is really known (an unknown time stays null).
+const timelineOf = (i) => {
+  if (i.statusHistory?.length) return i.statusHistory.map((h) => ({ status: h.status, at: h.at }));
+  const steps = [{ status: 'Pending', at: i.createdAt }];
+  if (i.status !== 'Pending') steps.push({ status: i.status, at: i.status === 'Resolved' ? i.resolvedAt || null : null });
+  return steps;
+};
+
+// Withdrawn reports never show up in lists, searches or counts.
+incidentSchema.pre([/^find/, 'countDocuments'], function () { this.where({ withdrawnAt: null }); });
+incidentSchema.pre('aggregate', function () { this.pipeline().unshift({ $match: { withdrawnAt: null } }); });
+
 incidentSchema.statics.nextReferenceId = async function (date = new Date()) {
   const year = date.getFullYear();
   const n = await Counter.next(`incident-${year}`);
   return `${REFERENCE_PREFIX}-${year}-${String(n).padStart(6, '0')}`;
+};
+
+// Hours a PENDING report has been waiting. null once it is In Review / Resolved.
+const pendingHours = (i) => (i.status === 'Pending' && i.createdAt ? (Date.now() - new Date(i.createdAt).getTime()) / 3600000 : null);
+
+// Feedback for the CURRENT resolution only. null while open or not answered yet.
+const feedbackOf = (i) => {
+  if (i.status !== 'Resolved') return null;
+  const f = (i.feedbacks || []).find((x) => Number(x.resolvedAt) === Number(i.resolvedAt));
+  return f ? { satisfied: f.satisfied, comment: f.comment, at: f.at } : null;
 };
 
 const base = (i) => ({
@@ -68,6 +138,11 @@ const base = (i) => ({
   status: i.status,
   assignee: i.assignedTo?.name || i.assignee, // real staff name if assigned (needs populate), else the old text
   outcome: i.outcome,
+  timeline: timelineOf(i),
+  feedback: feedbackOf(i),
+  reopenRequested: feedbackOf(i)?.satisfied === false,
+  moreFiles: (i.extraAttachments || []).map((a, index) => ({ n: index + 1, file: a.originalName, fileType: a.mimeType, fileSize: a.size })),
+  messageCount: i.messages?.length || 0,
   createdAt: i.createdAt, updatedAt: i.updatedAt, // updatedAt: screens show "Updated 2h ago"
 });
 
@@ -80,8 +155,14 @@ incidentSchema.methods.toOwnerView = function () {
 incidentSchema.methods.toAdminView = function () {
   const view = base(this);
   view.who = this.anonymous ? null : this.reporter?.name || null;
+  view.priority = priorityOf(this.isSafe, this.isOngoing); // FR-06: High when not safe OR still ongoing
   view.assignedTo = this.assignedTo ? String(this.assignedTo._id || this.assignedTo) : null; // for the admin's staff dropdown
   view.assignedAt = this.assignedAt;
+  // SLA fields: admin only (the student and staff views stay exactly as they were)
+  const ph = pendingHours(this);
+  view.pendingHours = ph === null ? null : Math.floor(ph);
+  view.slaBreached = ph !== null && ph > SLA_HOURS;
+  view.resolvedAt = this.resolvedAt || null;
   return view;
 };
 
@@ -89,6 +170,7 @@ incidentSchema.methods.toAdminView = function () {
 incidentSchema.methods.toTaskView = function () {
   const view = base(this);
   view.who = this.anonymous ? null : this.reporter?.name || null;
+  view.priority = priorityOf(this.isSafe, this.isOngoing);
   view.assignedAt = this.assignedAt;
   view.assignedBy = this.assignedBy?.name || null;
   return view;
