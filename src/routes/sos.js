@@ -1073,6 +1073,8 @@ router.get(
       const rows = await User.find({
         role: 'staff',
         isActive: true,
+        isApproved: { $ne: false },
+
       })
         .select(
           'name email phone department staffId designation availability'
@@ -1276,6 +1278,7 @@ router.post(
         _id: staffId,
         role: 'staff',
         isActive: true,
+        isApproved: { $ne: false },
       }).select('name');
 
       if (!staffMember) {

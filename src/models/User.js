@@ -96,6 +96,12 @@ const userSchema = new mongoose.Schema(
       default: true,
     },
 
+    // New staff sign-ups stay false until an admin approves them. Old accounts count as approved.
+    isApproved: {
+      type: Boolean,
+      default: true,
+    },
+    
     lastLoginAt: {
       type: Date,
     },

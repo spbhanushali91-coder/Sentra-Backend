@@ -16,7 +16,7 @@ router.get('/', async (req, res, next) => {
     if (typeof role !== 'string' || !ASSIGNABLE_ROLES.includes(role))
       return res.status(400).json({ success: false, message: 'Invalid role.' });
 
-    const users = await User.find({ role, isActive: true }).sort({ name: 1 }).limit(500);
+    const users = await User.find({ role, isActive: true, isApproved: { $ne: false } }).sort({ name: 1 }).limit(500);
 
     const counts = await Incident.aggregate([
       { $match: { assignedTo: { $in: users.map((u) => u._id) }, status: { $ne: 'Resolved' } } },
