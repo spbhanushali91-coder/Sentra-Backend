@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
 const SosAlert = require('../models/SosAlert');
-
+const { sendMail, templates } = require('./email');
 // ---------------------------------------------------------------------------------------------
 // SENTRA REALTIME SERVICE
 //
@@ -914,7 +914,8 @@ async function closeSosAlerts(
     'sos_problem_solved',
     'sos_priority_updated',
     'sos_resolved',
-  ]
+  ],
+  extra = {}
 ) {
   if (!referenceId) return;
 
@@ -922,6 +923,7 @@ async function closeSosAlerts(
     type: { $in: types },
     referenceId,
     ackAt: null,
+    ...extra,
   });
 
   for (const p of pending) {
@@ -1268,7 +1270,43 @@ async function sendSosReminder(sos, now) {
   return sent;
 }
 
+const SOS_EMAIL_AFTER_MS = 2 * 60 * 1000;
+const SOS_EMAIL_MAX_AGE_MS = 60 * 60 * 1000; // never email about old test cases left as "sent"
+
+async function emailPendingSos(now = new Date()) {
+  try {
+    const pending = await SosAlert.find({
+      status: 'sent',
+      adminEmailSentAt: null,
+      createdAt: { $lte: new Date(now - SOS_EMAIL_AFTER_MS), $gte: new Date(now - SOS_EMAIL_MAX_AGE_MS) },
+    }).select('_id createdAt');
+    if (!pending.length) return;
+
+    const admins = await User.find({ role: 'admin', isActive: true }).select('email');
+    const to = admins.map((a) => a.email).filter(Boolean);
+    if (!to.length) return;
+
+    for (const sos of pending) {
+      // Claim first, so one SOS is never emailed twice.
+      const claim = await SosAlert.updateOne(
+        { _id: sos._id, status: 'sent', adminEmailSentAt: null },
+        { $set: { adminEmailSentAt: now } }
+      );
+      if (!claim.modifiedCount) continue;
+
+      // Not awaited, so a slow mail server cannot delay the sweep. A failed send is retried.
+      sendMail({ to, ...templates.sosPending(sos) })
+        .then((ok) => ok || SosAlert.updateOne({ _id: sos._id }, { $set: { adminEmailSentAt: null } }))
+        .catch((e) => console.error('SOS email retry reset failed:', e.message));
+    }
+  } catch (e) {
+    console.error('SOS email check failed:', e.message);
+  }
+}
+
+
 async function runSosReminderSweep(now = new Date()) {
+        await emailPendingSos(now);  
   const open = await SosAlert.listOpen(100);
 
   let reminded = 0;
@@ -1374,6 +1412,7 @@ function startEscalation() {
 
     try {
       await runSosReminderSweep();
+      
     } catch (err) {
       console.error('SOS reminder sweep failed:', err.message);
     } finally {

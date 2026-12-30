@@ -578,6 +578,12 @@ const sosSchema = new mongoose.Schema(
       default: 0,
     },
 
+    // Set once when admins are emailed about an SOS nobody accepted.
+    adminEmailSentAt: {
+      type: Date,
+      default: null,
+    },
+        
     // Current assigned staff member.
     assignment: {
       type: assignmentSchema,
