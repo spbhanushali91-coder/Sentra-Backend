@@ -9,7 +9,7 @@ const { requireAuth, requireRole } = require('../middleware/auth');
 const { upload, matchesSignature } = require('../middleware/upload');
 const { uploadBuffer, destroyAsset, openAssetStream } = require('../services/evidenceStorage');
 const { alertTaskAssigned, retractTaskAlerts , clearTaskAlerts, notifyReporter, notifyMessage, notifyChat, notifyReopenRequest } = require('../services/realtime');
-
+const { sendMail, templates } = require('../services/email');
 const { buildReceiptPdf } = require('../services/receiptPdf');
 
 const router = express.Router();
@@ -37,9 +37,20 @@ const POP_TASK = [
 // Never throws: the change is already saved, so a failed alert is only logged. notifyReporter itself
 // skips reporters who are not students.
 const NOTIFY_STATUSES = ['In Review', 'Resolved']; // moving back to "Pending" does not alert the student
+async function emailResolved(incident) {
+  try {
+    const reporterId = incident.reporter?._id || incident.reporter;
+    const user = await User.findById(reporterId).select('email');
+    if (user?.email) await sendMail({ to: user.email, ...templates.resolved(incident) });
+  } catch (e) { console.error('Could not send resolved email:', e.message); }
+}
+
 async function tellReporter(incident, type) {
   try { await notifyReporter({ incident, type }); }
   catch (e) { console.error('Could not send student alert:', e.message); }
+  if (type === 'report_status' && incident.status === 'Resolved') {
+    emailResolved(incident); // not awaited: the response must not wait for the mail server
+  }
 }
 
 // ------------------------------------------------------------------ submit
@@ -522,6 +533,38 @@ router.post('/:referenceId/withdraw', requireRole('student', 'staff'), async (re
       catch (e) { console.error('Could not remove task alerts:', e.message); }
     }
     res.json({ success: true, message: 'Report withdrawn.' });
+  } catch (err) { next(err); }
+});
+
+// POST /api/incidents/:referenceId/escalate   reporter   unresolved report older than 7 days -> email admins
+const ESCALATE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+router.post('/:referenceId/escalate', requireRole('student', 'staff'), async (req, res, next) => {
+  try {
+    const ref = str(req.params.referenceId).trim().toUpperCase();
+    const inc = REF_RE.test(ref) ? await Incident.findOne({ referenceId: ref, reporter: req.user._id }) : null;
+    if (!inc) return notFound(res);
+    if (inc.status === 'Resolved') return bad(res, 'This report is already resolved.');
+
+    const cutoff = new Date(Date.now() - ESCALATE_AFTER_MS);
+    if (inc.createdAt > cutoff) return bad(res, 'You can send this to admin after 7 days.');
+
+    const admins = await User.find({ role: 'admin', isActive: true }).select('email');
+    const to = admins.map((a) => a.email).filter(Boolean);
+    if (!to.length) return bad(res, 'No admin is available to receive this.');
+
+    // Claim first, so double clicks cannot send two emails.
+    const claim = await Incident.updateOne(
+      { _id: inc._id, $or: [{ lastEscalatedAt: null }, { lastEscalatedAt: { $lte: cutoff } }] },
+      { $set: { lastEscalatedAt: new Date() } },
+      { timestamps: false }
+    );
+    if (!claim.modifiedCount) return bad(res, 'You already sent this to admin in the last 7 days.');
+
+    if (!(await sendMail({ to, ...templates.escalation(inc) }))) {
+      await Incident.updateOne({ _id: inc._id }, { $set: { lastEscalatedAt: inc.lastEscalatedAt || null } }, { timestamps: false });
+      return bad(res, 'Could not send the email. Please try again.');
+    }
+    res.json({ success: true, message: 'Sent to admin.' });
   } catch (err) { next(err); }
 });
 

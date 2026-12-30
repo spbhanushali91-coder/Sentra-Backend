@@ -35,6 +35,7 @@ const incidentSchema = new mongoose.Schema(
     isSafe: { type: String, trim: true, maxlength: 40, default: '' },
     anonymous: { type: Boolean, default: false },
     reporter: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    lastEscalatedAt: { type: Date, default: null },    
     status: { type: String, enum: { values: STATUSES, message: 'Invalid status.' }, default: 'Pending' },
     assignee: { type: String, trim: true, maxlength: 120, default: '' }, // OLD free-text name; kept so existing reports don't break
     // --- real assignment (admin -> staff) ---
