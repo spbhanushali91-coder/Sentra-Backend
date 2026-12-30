@@ -129,9 +129,12 @@ router.post('/register', async (req, res, next) => {
       name,
       email,
       role,
+            isApproved: role !== 'staff', // staff waits for admin approval before getting assigned work
       passwordHash: await User.hashPassword(password),
     });
 
+    // Tell open admin screens, so a new staff sign-up shows without a refresh.
+    if (role === 'staff') require('../services/realtime').emitToAdmins('users:changed', {});    
     res.status(201).json({
       success: true,
       message: 'Account created. Sign in to continue.',
@@ -184,6 +187,12 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       });
     }
 
+    if (user.role === 'staff' && user.isApproved === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your staff account is waiting for admin approval.',
+      });
+    }    
     user.lastLoginAt = new Date();
 
     try {

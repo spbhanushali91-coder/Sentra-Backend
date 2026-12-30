@@ -1,5 +1,8 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const Incident = require('../models/Incident');
+const User = require('../models/User');
+const { buildCsv, buildPdf } = require('../services/reportExport');
 const { STATUSES, CATEGORIES, SLA_HOURS } = require('../config/constants');
 const { requireAuth, requireRole } = require('../middleware/auth');
 
@@ -67,6 +70,66 @@ router.get('/stats', async (req, res, next) => {
       slaHours: SLA_HOURS,
       avgResolutionHours: resolution[0] ? Math.round(resolution[0].avgMs / 3600000) : null,
     });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ users
+// GET /api/admin/users   (admin)   everyone, newest first. The page does search and role filtering.
+router.get('/users', async (req, res, next) => {
+  try {
+    const users = await User.find().sort({ createdAt: -1 }).limit(1000);
+    res.json({ success: true, users });
+  } catch (err) { next(err); }
+});
+
+// PATCH /api/admin/users/:id   (admin)   { action: 'approve' | 'disable' | 'enable' }
+const USER_ACTIONS = {
+  approve: { isApproved: true },
+  disable: { isActive: false },
+  enable: { isActive: true },
+};
+
+router.patch('/users/:id', async (req, res, next) => {
+  try {
+    const action = String(req.body?.action || '');
+    if (!Object.hasOwn(USER_ACTIONS, action)) {
+      return res.status(400).json({ success: false, message: 'Invalid action.' });
+    }
+
+    // Admin accounts cannot be changed here, so an admin can never lock out admins (or themselves).
+    const user = mongoose.isValidObjectId(req.params.id)
+      ? await User.findOneAndUpdate(
+        { _id: req.params.id, role: { $ne: 'admin' } },
+        { $set: USER_ACTIONS[action] },
+        { new: true }
+      )
+      : null;
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+    res.json({ success: true, message: 'User updated.', user });
+  } catch (err) { next(err); }
+});
+
+// POST /api/admin/reports/export  { format: 'csv' | 'pdf', ids: [referenceId] }  -> the reports shown on screen, as a file.
+router.post('/reports/export', async (req, res, next) => {
+  try {
+    const { format, ids } = req.body || {};
+    if (format !== 'csv' && format !== 'pdf') return res.status(400).json({ success: false, message: 'Choose CSV or PDF.' });
+    if (!Array.isArray(ids) || !ids.length || ids.length > 2000 || !ids.every((x) => typeof x === 'string'))
+      return res.status(400).json({ success: false, message: 'Choose between 1 and 2000 reports to export.' });
+
+    const found = await Incident.find({ referenceId: { $in: ids } })
+      .populate([{ path: 'reporter', select: 'name' }, { path: 'assignedTo', select: 'name' }]);
+    const byId = new Map(found.map((i) => [i.referenceId, i.toAdminView()]));
+    const reports = ids.map((id) => byId.get(id)).filter(Boolean); // same order as on screen
+
+    const body = format === 'csv' ? buildCsv(reports) : await buildPdf(reports);
+    res.set({
+      'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/pdf',
+      'Content-Disposition': `attachment; filename="sentra-reports.${format}"`,
+      'Cache-Control': 'no-store',
+    });
+    res.send(body);
   } catch (err) { next(err); }
 });
 

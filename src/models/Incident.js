@@ -72,6 +72,25 @@ const incidentSchema = new mongoose.Schema(
       }, { _id: false })],
       default: [],
     },
+    // Internal chat: only admin and the assigned staff. NEVER add this to any view the reporter gets.
+    internalMessages: {
+      type: [new mongoose.Schema({
+        from: { type: String, enum: ['admin', 'staff'], required: true },
+        text: { type: String, required: true, trim: true, maxlength: 1000 },
+        at: { type: Date, default: Date.now },
+      }, { _id: false })],
+      default: [],
+    },
+    // When each side last opened a chat. Messages newer than this (from another side) are unread.
+    chatRead: {
+      reporter: { type: Date, default: null },
+      admin: { type: Date, default: null },
+      staff: { type: Date, default: null },
+    },
+    internalRead: {
+      admin: { type: Date, default: null },
+      staff: { type: Date, default: null },
+    },
   },
   { timestamps: true }
 );
@@ -98,6 +117,13 @@ incidentSchema.pre('validate', function () {
   const last = this.statusHistory[this.statusHistory.length - 1];
   if (last?.status === this.status) return;
   this.statusHistory.push({ status: this.status, at: this.isNew ? this.createdAt || new Date() : new Date() });
+});
+
+// A newly assigned staff member has not read anything yet.
+incidentSchema.pre('validate', function () {
+  if (this.isNew || !this.isModified('assignedTo')) return;
+  this.set('chatRead.staff', null);
+  this.set('internalRead.staff', null);
 });
 
 // Old reports have no history yet: show only what is really known (an unknown time stays null).
@@ -145,6 +171,15 @@ const base = (i) => ({
   messageCount: i.messages?.length || 0,
   createdAt: i.createdAt, updatedAt: i.updatedAt, // updatedAt: screens show "Updated 2h ago"
 });
+
+// Unread messages for one side. thread: 'reporter' | 'internal', side: 'reporter' | 'admin' | 'staff'.
+incidentSchema.methods.unreadCount = function (thread, side) {
+  const internal = thread === 'internal';
+  if (internal && side === 'reporter') return 0;
+  const list = (internal ? this.internalMessages : this.messages) || [];
+  const seen = (internal ? this.internalRead : this.chatRead)?.[side];
+  return list.filter((m) => m.from !== side && (!seen || m.at > seen)).length;
+};
 
 // Reporter ka apna view
 incidentSchema.methods.toOwnerView = function () {

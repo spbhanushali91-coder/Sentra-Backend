@@ -1438,7 +1438,41 @@ async function notifyReopenRequest(incident) {
   })));
 }
 
+// A new chat message. Live event 'chat:message' carries only { referenceId, thread, from } (screens then reload),
+// and a bell notification goes to the other people in that chat. internal thread: NEVER the reporter.
+async function notifyChat({ incident, from, thread }) {
+  const internal = thread === 'internal';
+  const idOf = (v) => (v ? String(v._id || v) : null);
+  const staff = idOf(incident.assignedTo);
+  const reporter = idOf(incident.reporter);
+  const admins = (await User.find({ role: 'admin', isActive: true }).select('_id')).map((u) => String(u._id));
+
+  const people = new Set(admins);
+  if (staff) people.add(staff);
+  if (!internal && reporter) people.add(reporter);
+  if (internal) people.delete(reporter);
+
+  // The sender also gets the live event (their other tabs), but no bell notification.
+  const sender = from === 'reporter' ? [reporter] : from === 'staff' ? [staff] : [];
+  const event = { referenceId: incident.referenceId, thread, from };
+
+  await Promise.all([...people].map(async (id) => {
+    await emitToUser(id, 'chat:message', event);
+    // An admin's message does not ring the other admins' bells.
+    if (sender.includes(id) || (from === 'admin' && admins.includes(id))) return;
+    await saveAndSendNotification({
+      recipient: id,
+      type: 'report_message',
+      referenceId: incident.referenceId,
+      title: internal ? 'New internal message' : 'New message',
+      message: `New ${internal ? 'internal ' : ''}message on report ${incident.referenceId}.`,
+      category: 'Report',
+    });
+  }));
+}
+
 module.exports = {
+  notifyChat,
   init,
   notifyReopenRequest,
   notifyMessage,

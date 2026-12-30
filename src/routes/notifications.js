@@ -2,7 +2,7 @@ const express = require('express');
 const Notification = require('../models/Notification');
 const { acknowledge ,emitToUser } = require('../services/realtime');
 const { requireAuth } = require('../middleware/auth');
-const STUDENT_TYPES = ['report_received', 'report_status']; // the alerts a student can mark as read in bulk
+const STUDENT_TYPES = ['report_received', 'report_status', 'report_message'];
 
 const router = express.Router();
 router.use(requireAuth); // everyone sees only THEIR OWN alerts (the filter always uses req.user._id)

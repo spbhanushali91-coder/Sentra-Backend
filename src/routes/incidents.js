@@ -1,12 +1,14 @@
 const express = require('express');
 const path = require('path');
 const Incident = require('../models/Incident');
+const AuditLog = require('../models/AuditLog');
+const { emitToUser, emitToAdmins } = require('../services/realtime');
 const User = require('../models/User');
 const { CATEGORIES, STATUSES, STAFF_SETTABLE_STATUSES, ASSIGNABLE_ROLES } = require('../config/constants');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { upload, matchesSignature } = require('../middleware/upload');
 const { uploadBuffer, destroyAsset, openAssetStream } = require('../services/evidenceStorage');
-const { alertTaskAssigned, retractTaskAlerts , clearTaskAlerts, notifyReporter, notifyMessage, notifyReopenRequest } = require('../services/realtime');
+const { alertTaskAssigned, retractTaskAlerts , clearTaskAlerts, notifyReporter, notifyMessage, notifyChat, notifyReopenRequest } = require('../services/realtime');
 
 const { buildReceiptPdf } = require('../services/receiptPdf');
 
@@ -124,6 +126,120 @@ router.get('/track/:referenceId', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ------------------------------------------------------------------ chat
+// GET  /api/incidents/chats                              my chat list with unread counts (all roles)
+// GET  /api/incidents/:referenceId/messages?thread=      reporter (default) | internal. Opening marks it read.
+// POST /api/incidents/:referenceId/messages              { text, thread }
+// reporter thread: reporter, admin, assigned staff. internal thread: admin and assigned staff ONLY.
+const MAX_MESSAGES = 100;
+const THREADS = {
+  reporter: { list: 'messages', read: 'chatRead' },
+  internal: { list: 'internalMessages', read: 'internalRead' },
+};
+
+// Which side I am on for this report, or null if it is not my report.
+function sideOf(req, inc) {
+  const me = String(req.user._id);
+  if (String(inc.reporter) === me) return 'reporter';
+  if (req.user.role === 'admin') return 'admin';
+  if (inc.assignedTo && String(inc.assignedTo._id || inc.assignedTo) === me) return 'staff';
+  return null;
+}
+
+// The reporter only ever sees "team": never a name, never whether it was the admin or the staff.
+const messageView = (m, side) => ({
+  from: side === 'reporter' && m.from !== 'reporter' ? 'team' : m.from,
+  mine: m.from === side,
+  text: m.text,
+  at: m.at,
+});
+
+// What the chat header / list row shows. The reporter's name is never included.
+const chatInfo = (inc, side) => ({
+  id: inc.referenceId, side, title: inc.title, category: inc.category, location: inc.location,
+  status: inc.status, anon: inc.anonymous, closed: inc.status === 'Resolved',
+  staff: side === 'reporter' ? null : inc.assignedTo?.name || null,
+  hasInternal: side !== 'reporter' && Boolean(inc.assignedTo),
+});
+
+async function threadFor(req, name) {
+  const ref = str(req.params.referenceId).trim().toUpperCase();
+  if (!REF_RE.test(ref) || !Object.hasOwn(THREADS, name)) return null;
+  const inc = await Incident.findOne({ referenceId: ref }).populate('assignedTo', 'name');
+  if (!inc) return null;
+  const side = sideOf(req, inc);
+  if (!side || (name === 'internal' && side === 'reporter')) return null;
+  return { inc, side, ...THREADS[name] };
+}
+
+// Must stay ABOVE router.get('/:referenceId'), otherwise "chats" is read as a reference ID.
+router.get('/chats', async (req, res, next) => {
+  try {
+    const me = req.user._id;
+    const filter = req.user.role === 'admin'
+      ? { $or: [{ assignedTo: { $ne: null } }, { 'messages.0': { $exists: true } }, { reporter: me }] }
+      : { $or: [{ reporter: me }, { assignedTo: me }] };
+    const incidents = await Incident.find(filter).sort({ updatedAt: -1 }).limit(500).populate('assignedTo', 'name');
+
+    const chats = incidents.map((inc) => {
+      const side = sideOf(req, inc);
+      const all = [
+        ...inc.messages.map((m) => ({ ...messageView(m, side), thread: 'reporter' })),
+        ...(side === 'reporter' ? [] : inc.internalMessages.map((m) => ({ ...messageView(m, side), thread: 'internal' }))),
+      ].sort((a, b) => b.at - a.at);
+      return {
+        ...chatInfo(inc, side),
+        unread: { reporter: inc.unreadCount('reporter', side), internal: inc.unreadCount('internal', side) },
+        last: all[0] || null,
+      };
+    }).sort((a, b) => (b.last?.at || 0) - (a.last?.at || 0));
+
+    res.json({ success: true, chats });
+  } catch (err) { next(err); }
+});
+
+router.get('/:referenceId/messages', async (req, res, next) => {
+  try {
+    const name = str(req.query.thread) || 'reporter';
+    const t = await threadFor(req, name);
+    if (!t) return notFound(res);
+    // timestamps: false -> just reading must not change "Updated ... ago"
+    await Incident.updateOne({ _id: t.inc._id }, { $set: { [`${t.read}.${t.side}`]: new Date() } }, { timestamps: false });
+    res.json({ success: true, chat: chatInfo(t.inc, t.side), messages: t.inc[t.list].map((m) => messageView(m, t.side)) });
+  } catch (err) { next(err); }
+});
+
+router.post('/:referenceId/messages', async (req, res, next) => {
+  try {
+    const name = str(req.body?.thread) || 'reporter';
+    const t = await threadFor(req, name);
+    if (!t) return notFound(res);
+    const { inc, side, list, read } = t;
+    const internal = name === 'internal';
+
+    const text = str(req.body?.text).trim();
+    if (!text || text.length > 1000) return bad(res, 'Write a message of up to 1000 characters.');
+    if (inc.status === 'Resolved') return bad(res, 'This report is resolved, so messages are closed.');
+    if (internal && !inc.assignedTo) return bad(res, 'Assign a staff member to use the internal chat.');
+
+    // One atomic write: two people sending together cannot overwrite each other.
+    const now = new Date();
+    const updated = await Incident.findOneAndUpdate(
+      { _id: inc._id, status: { $ne: 'Resolved' }, [`${list}.${MAX_MESSAGES - 1}`]: { $exists: false } },
+      { $push: { [list]: { from: side, text, at: now } }, $set: { [`${read}.${side}`]: now } },
+      { new: true, timestamps: !internal } // internal notes must not show the reporter an "update"
+    );
+    if (!updated) return bad(res, 'No more messages can be added to this report.');
+    // The message is already saved, so a failed alert is only logged.
+    try {
+      if (notifyChat) await notifyChat({ incident: updated, from: side, thread: name });
+      else if (!internal) await notifyMessage({ incident: updated, from: side });
+    } catch (e) { console.error('Could not send message alert:', e.message); }
+
+    res.status(201).json({ success: true, messages: updated[list].map((m) => messageView(m, side)) });
+  } catch (err) { next(err); }
+});
+
 // ------------------------------------------------------------------ staff tasks (reports ASSIGNED to me)
 // These routes sit above "/:referenceId" so that "tasks" is never mistaken for a reference ID.
 
@@ -188,6 +304,7 @@ router.patch('/tasks/:referenceId', requireRole('staff'), async (req, res, next)
 
     inc.set(changes);
     await inc.save();
+    if (inc.status !== prevStatus) await audit(inc, req.user, 'status', { from: prevStatus, to: inc.status });
 
     // Working on the task counts as accepting it. Closing the pending buzzer here stops a wrong escalation to the admins.
     // The update is already saved, so a failure here must not fail the request.
@@ -244,8 +361,8 @@ router.post('/:referenceId/assign', requireRole('admin'), async (req, res, next)
     const staffId = str((req.body || {}).staffId).trim();
     if (!OBJECT_ID_RE.test(staffId)) return bad(res, 'Choose a staff member.');
 
-    const staff = await User.findOne({ _id: staffId, role: { $in: ASSIGNABLE_ROLES }, isActive: true });
-    if (!staff) return bad(res, 'That staff member is not available.');
+    const staff = await User.findOne({ _id: staffId, role: { $in: ASSIGNABLE_ROLES }, isActive: true, isApproved: { $ne: false } });
+        if (!staff) return bad(res, 'That staff member is not available.');
 
     const inc = await Incident.findOne({ referenceId: ref }).populate(POP_ADMIN);
     if (!inc) return notFound(res);
@@ -262,6 +379,7 @@ router.post('/:referenceId/assign', requireRole('admin'), async (req, res, next)
     inc.assignedAt = new Date();
     inc.assignee = ''; // the old free-text name is replaced by the real assignment
     await inc.save();
+    await audit(inc, req.user, 'assign', { to: staff.name });
 
     // Buzz the new staff member: the alert is saved first, then pushed over the websocket.
     // The assignment is already saved, so if the alert fails the admin is told instead of the request failing.
@@ -309,8 +427,11 @@ router.patch('/:referenceId', requireRole('admin'), async (req, res, next) => {
     const inc = await Incident.findOne({ referenceId: ref }).populate(POP_ADMIN);
     if (!inc) return notFound(res);
     const prevStatus = inc.status;
+    const prevCategory = inc.category;
     inc.set(changes);
     await inc.save();
+    if (inc.status !== prevStatus) await audit(inc, req.user, 'status', { from: prevStatus, to: inc.status });
+    if (inc.category !== prevCategory) await audit(inc, req.user, 'category', { from: prevCategory, to: inc.category });
     if (inc.status !== prevStatus && NOTIFY_STATUSES.includes(inc.status)) await tellReporter(inc, 'report_status');
     res.json({ success: true, message: 'Changes saved', incident: inc.toAdminView() });
   } catch (err) { next(err); }
@@ -343,62 +464,6 @@ router.get('/:referenceId/attachment', async (req, res, next) => {
     if (contentLength) res.set('Content-Length', contentLength);
     stream.on('error', (e) => { console.error('Attachment stream error:', e.message); res.destroy(e); });
     stream.pipe(res);
-  } catch (err) { next(err); }
-});
-
-// ------------------------------------------------------------------ follow-up messages
-// GET  /api/incidents/:referenceId/messages
-// POST /api/incidents/:referenceId/messages   { text }
-// Allowed: admin, the assigned staff member, and the reporter. The team asks first, then the reporter can reply.
-const MAX_MESSAGES = 100;
-
-// The report plus which side I am on, or null if it is not my report.
-async function threadFor(req) {
-  const ref = str(req.params.referenceId).trim().toUpperCase();
-  if (!REF_RE.test(ref)) return null;
-  const inc = await Incident.findOne({ referenceId: ref });
-  if (!inc) return null;
-  const me = String(req.user._id);
-  let side = null;
-  if (String(inc.reporter) === me) side = 'reporter';
-  else if (req.user.role === 'admin') side = 'admin';
-  else if (inc.assignedTo && String(inc.assignedTo) === me) side = 'staff';
-  return side ? { inc, side } : null;
-}
-const threadView = (inc) => inc.messages.map((m) => ({ from: m.from, text: m.text, at: m.at }));
-
-router.get('/:referenceId/messages', async (req, res, next) => {
-  try {
-    const thread = await threadFor(req);
-    if (!thread) return notFound(res);
-    res.json({ success: true, messages: threadView(thread.inc) });
-  } catch (err) { next(err); }
-});
-
-router.post('/:referenceId/messages', async (req, res, next) => {
-  try {
-    const thread = await threadFor(req);
-    if (!thread) return notFound(res);
-    const { inc, side } = thread;
-
-    const text = str(req.body?.text).trim();
-    if (!text || text.length > 1000) return bad(res, 'Write a message of up to 1000 characters.');
-    if (inc.status === 'Resolved') return bad(res, 'This report is resolved, so messages are closed.');
-    if (side === 'reporter' && !inc.messages.some((m) => m.from !== 'reporter'))
-      return bad(res, 'You can reply once the campus team sends a message.');
-
-    // One atomic write: two people sending together cannot overwrite each other.
-    const updated = await Incident.findOneAndUpdate(
-      { _id: inc._id, status: { $ne: 'Resolved' }, [`messages.${MAX_MESSAGES - 1}`]: { $exists: false } },
-      { $push: { messages: { from: side, text, at: new Date() } } },
-      { new: true }
-    );
-    if (!updated) return bad(res, 'No more messages can be added to this report.');
-    // The message is already saved, so a failed alert is only logged.
-    try { await notifyMessage({ incident: updated, from: side }); }
-    catch (e) { console.error('Could not send message alert:', e.message); }
-
-    res.status(201).json({ success: true, messages: threadView(updated) });
   } catch (err) { next(err); }
 });
 
@@ -500,6 +565,7 @@ router.post('/:referenceId/reopen', requireRole('admin'), async (req, res, next)
 
     inc.status = 'In Review'; // the model records the timeline step and clears resolvedAt
     await inc.save();
+    await audit(inc, req.user, 'reopen', { from: 'Resolved', to: 'In Review' });
     await tellReporter(inc, 'report_status');
     await inc.populate(POP_ADMIN);
     res.json({ success: true, message: 'Report reopened.', incident: inc.toAdminView() });
@@ -521,6 +587,86 @@ router.get('/:referenceId/receipt.pdf', requireRole('student', 'staff'), async (
       'Cache-Control': 'private, no-store',
     });
     res.send(pdf);
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ internal notes + audit log
+const MAX_NOTES = 3; // active notes per report, so the board cannot be flooded
+const entryView = (e) => ({ id: String(e._id), type: e.type, by: e.byName, role: e.byRole, text: e.text, from: e.from, to: e.to, at: e.createdAt });
+
+// A failed log must never fail the action that is already saved.
+async function audit(inc, user, type, extra = {}) {
+  try {
+    return await AuditLog.create({ incident: inc._id, type, by: user._id, byName: user.name, byRole: user.role, ...extra });
+  } catch (e) {
+    console.error('Could not write audit log:', e.message);
+    return null;
+  }
+}
+
+// Admin: any report. Staff: only a report assigned to them. Students never reach these routes.
+async function findForNotes(req) {
+  const ref = str(req.params.referenceId).trim().toUpperCase();
+  if (!REF_RE.test(ref)) return null;
+  const filter = { referenceId: ref };
+  if (req.user.role !== 'admin') filter.assignedTo = req.user._id;
+  return Incident.findOne(filter);
+}
+
+// GET: notes for admin and assigned staff; the change history only for admin.
+router.get('/:referenceId/notes', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const inc = await findForNotes(req);
+    if (!inc) return notFound(res);
+    const filter = { incident: inc._id };
+    if (req.user.role !== 'admin') filter.type = 'note';
+    const docs = await AuditLog.find(filter).sort({ createdAt: -1 }).limit(200);
+    const me = String(req.user._id);
+    const notes = docs.filter((d) => d.type === 'note' && !d.deletedAt).map((d) => ({ ...entryView(d), mine: String(d.by) === me }));
+    const history = req.user.role !== 'admin' ? [] : docs
+      .filter((d) => d.type !== 'note' || d.deletedAt)
+      .map((d) => (d.type === 'note' ? { ...entryView(d), type: 'note removed', to: d.text } : entryView(d)));
+    res.json({ success: true, notes, history });
+  } catch (err) { next(err); }
+});
+
+router.post('/:referenceId/notes', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const text = str(req.body?.text).trim();
+    if (!text) return bad(res, 'Write the note first.');
+    if (text.length > 500) return bad(res, 'Note must be 500 characters or fewer.');
+    const inc = await findForNotes(req);
+    if (!inc) return notFound(res);
+    const active = await AuditLog.countDocuments({ incident: inc._id, type: 'note', deletedAt: null });
+    if (active >= MAX_NOTES) return bad(res, 'Please close previous sticky notes.');
+    const entry = await AuditLog.create({ incident: inc._id, type: 'note', by: req.user._id, byName: req.user.name, byRole: req.user.role, text });
+    const note = entryView(entry);
+    const event = { referenceId: inc.referenceId, note };
+    try {
+      emitToAdmins('note:new', event);
+      if (inc.assignedTo) await emitToUser(inc.assignedTo, 'note:new', event);
+    } catch (e) { console.error('Could not push note:', e.message); }
+    res.status(201).json({ success: true, message: 'Note added.', note: { ...note, mine: true } });
+  } catch (err) { next(err); }
+});
+
+// Only the writer can remove a note.
+router.delete('/:referenceId/notes/:noteId', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const inc = await findForNotes(req);
+    const id = str(req.params.noteId);
+    if (!inc || !/^[a-f0-9]{24}$/i.test(id)) return notFound(res);
+    const entry = await AuditLog.findOneAndUpdate(
+      { _id: id, incident: inc._id, type: 'note', by: req.user._id, deletedAt: null },
+      { $set: { deletedAt: new Date() } }
+    );
+    if (!entry) return bad(res, 'You can only remove your own note.');
+    const event = { referenceId: inc.referenceId, removedId: id };
+    try {
+      emitToAdmins('note:new', event);
+      if (inc.assignedTo) await emitToUser(inc.assignedTo, 'note:new', event);
+    } catch (e) { console.error('Could not push note removal:', e.message); }
+    res.json({ success: true, message: 'Note removed.' });
   } catch (err) { next(err); }
 });
 
