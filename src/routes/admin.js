@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Incident = require('../models/Incident');
 const User = require('../models/User');
+const { buildCsv, buildPdf } = require('../services/reportExport');
 const { STATUSES, CATEGORIES, SLA_HOURS } = require('../config/constants');
 const { requireAuth, requireRole } = require('../middleware/auth');
 
@@ -106,6 +107,29 @@ router.patch('/users/:id', async (req, res, next) => {
     if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
     res.json({ success: true, message: 'User updated.', user });
+  } catch (err) { next(err); }
+});
+
+// POST /api/admin/reports/export  { format: 'csv' | 'pdf', ids: [referenceId] }  -> the reports shown on screen, as a file.
+router.post('/reports/export', async (req, res, next) => {
+  try {
+    const { format, ids } = req.body || {};
+    if (format !== 'csv' && format !== 'pdf') return res.status(400).json({ success: false, message: 'Choose CSV or PDF.' });
+    if (!Array.isArray(ids) || !ids.length || ids.length > 2000 || !ids.every((x) => typeof x === 'string'))
+      return res.status(400).json({ success: false, message: 'Choose between 1 and 2000 reports to export.' });
+
+    const found = await Incident.find({ referenceId: { $in: ids } })
+      .populate([{ path: 'reporter', select: 'name' }, { path: 'assignedTo', select: 'name' }]);
+    const byId = new Map(found.map((i) => [i.referenceId, i.toAdminView()]));
+    const reports = ids.map((id) => byId.get(id)).filter(Boolean); // same order as on screen
+
+    const body = format === 'csv' ? buildCsv(reports) : await buildPdf(reports);
+    res.set({
+      'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/pdf',
+      'Content-Disposition': `attachment; filename="sentra-reports.${format}"`,
+      'Cache-Control': 'no-store',
+    });
+    res.send(body);
   } catch (err) { next(err); }
 });
 

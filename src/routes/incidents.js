@@ -1,6 +1,8 @@
 const express = require('express');
 const path = require('path');
 const Incident = require('../models/Incident');
+const AuditLog = require('../models/AuditLog');
+const { emitToUser, emitToAdmins } = require('../services/realtime');
 const User = require('../models/User');
 const { CATEGORIES, STATUSES, STAFF_SETTABLE_STATUSES, ASSIGNABLE_ROLES } = require('../config/constants');
 const { requireAuth, requireRole } = require('../middleware/auth');
@@ -302,6 +304,7 @@ router.patch('/tasks/:referenceId', requireRole('staff'), async (req, res, next)
 
     inc.set(changes);
     await inc.save();
+    if (inc.status !== prevStatus) await audit(inc, req.user, 'status', { from: prevStatus, to: inc.status });
 
     // Working on the task counts as accepting it. Closing the pending buzzer here stops a wrong escalation to the admins.
     // The update is already saved, so a failure here must not fail the request.
@@ -376,6 +379,7 @@ router.post('/:referenceId/assign', requireRole('admin'), async (req, res, next)
     inc.assignedAt = new Date();
     inc.assignee = ''; // the old free-text name is replaced by the real assignment
     await inc.save();
+    await audit(inc, req.user, 'assign', { to: staff.name });
 
     // Buzz the new staff member: the alert is saved first, then pushed over the websocket.
     // The assignment is already saved, so if the alert fails the admin is told instead of the request failing.
@@ -423,8 +427,11 @@ router.patch('/:referenceId', requireRole('admin'), async (req, res, next) => {
     const inc = await Incident.findOne({ referenceId: ref }).populate(POP_ADMIN);
     if (!inc) return notFound(res);
     const prevStatus = inc.status;
+    const prevCategory = inc.category;
     inc.set(changes);
     await inc.save();
+    if (inc.status !== prevStatus) await audit(inc, req.user, 'status', { from: prevStatus, to: inc.status });
+    if (inc.category !== prevCategory) await audit(inc, req.user, 'category', { from: prevCategory, to: inc.category });
     if (inc.status !== prevStatus && NOTIFY_STATUSES.includes(inc.status)) await tellReporter(inc, 'report_status');
     res.json({ success: true, message: 'Changes saved', incident: inc.toAdminView() });
   } catch (err) { next(err); }
@@ -558,6 +565,7 @@ router.post('/:referenceId/reopen', requireRole('admin'), async (req, res, next)
 
     inc.status = 'In Review'; // the model records the timeline step and clears resolvedAt
     await inc.save();
+    await audit(inc, req.user, 'reopen', { from: 'Resolved', to: 'In Review' });
     await tellReporter(inc, 'report_status');
     await inc.populate(POP_ADMIN);
     res.json({ success: true, message: 'Report reopened.', incident: inc.toAdminView() });
@@ -579,6 +587,86 @@ router.get('/:referenceId/receipt.pdf', requireRole('student', 'staff'), async (
       'Cache-Control': 'private, no-store',
     });
     res.send(pdf);
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------------ internal notes + audit log
+const MAX_NOTES = 3; // active notes per report, so the board cannot be flooded
+const entryView = (e) => ({ id: String(e._id), type: e.type, by: e.byName, role: e.byRole, text: e.text, from: e.from, to: e.to, at: e.createdAt });
+
+// A failed log must never fail the action that is already saved.
+async function audit(inc, user, type, extra = {}) {
+  try {
+    return await AuditLog.create({ incident: inc._id, type, by: user._id, byName: user.name, byRole: user.role, ...extra });
+  } catch (e) {
+    console.error('Could not write audit log:', e.message);
+    return null;
+  }
+}
+
+// Admin: any report. Staff: only a report assigned to them. Students never reach these routes.
+async function findForNotes(req) {
+  const ref = str(req.params.referenceId).trim().toUpperCase();
+  if (!REF_RE.test(ref)) return null;
+  const filter = { referenceId: ref };
+  if (req.user.role !== 'admin') filter.assignedTo = req.user._id;
+  return Incident.findOne(filter);
+}
+
+// GET: notes for admin and assigned staff; the change history only for admin.
+router.get('/:referenceId/notes', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const inc = await findForNotes(req);
+    if (!inc) return notFound(res);
+    const filter = { incident: inc._id };
+    if (req.user.role !== 'admin') filter.type = 'note';
+    const docs = await AuditLog.find(filter).sort({ createdAt: -1 }).limit(200);
+    const me = String(req.user._id);
+    const notes = docs.filter((d) => d.type === 'note' && !d.deletedAt).map((d) => ({ ...entryView(d), mine: String(d.by) === me }));
+    const history = req.user.role !== 'admin' ? [] : docs
+      .filter((d) => d.type !== 'note' || d.deletedAt)
+      .map((d) => (d.type === 'note' ? { ...entryView(d), type: 'note removed', to: d.text } : entryView(d)));
+    res.json({ success: true, notes, history });
+  } catch (err) { next(err); }
+});
+
+router.post('/:referenceId/notes', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const text = str(req.body?.text).trim();
+    if (!text) return bad(res, 'Write the note first.');
+    if (text.length > 500) return bad(res, 'Note must be 500 characters or fewer.');
+    const inc = await findForNotes(req);
+    if (!inc) return notFound(res);
+    const active = await AuditLog.countDocuments({ incident: inc._id, type: 'note', deletedAt: null });
+    if (active >= MAX_NOTES) return bad(res, 'Please close previous sticky notes.');
+    const entry = await AuditLog.create({ incident: inc._id, type: 'note', by: req.user._id, byName: req.user.name, byRole: req.user.role, text });
+    const note = entryView(entry);
+    const event = { referenceId: inc.referenceId, note };
+    try {
+      emitToAdmins('note:new', event);
+      if (inc.assignedTo) await emitToUser(inc.assignedTo, 'note:new', event);
+    } catch (e) { console.error('Could not push note:', e.message); }
+    res.status(201).json({ success: true, message: 'Note added.', note: { ...note, mine: true } });
+  } catch (err) { next(err); }
+});
+
+// Only the writer can remove a note.
+router.delete('/:referenceId/notes/:noteId', requireRole('admin', 'staff'), async (req, res, next) => {
+  try {
+    const inc = await findForNotes(req);
+    const id = str(req.params.noteId);
+    if (!inc || !/^[a-f0-9]{24}$/i.test(id)) return notFound(res);
+    const entry = await AuditLog.findOneAndUpdate(
+      { _id: id, incident: inc._id, type: 'note', by: req.user._id, deletedAt: null },
+      { $set: { deletedAt: new Date() } }
+    );
+    if (!entry) return bad(res, 'You can only remove your own note.');
+    const event = { referenceId: inc.referenceId, removedId: id };
+    try {
+      emitToAdmins('note:new', event);
+      if (inc.assignedTo) await emitToUser(inc.assignedTo, 'note:new', event);
+    } catch (e) { console.error('Could not push note removal:', e.message); }
+    res.json({ success: true, message: 'Note removed.' });
   } catch (err) { next(err); }
 });
 
